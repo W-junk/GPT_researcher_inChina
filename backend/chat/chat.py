@@ -11,7 +11,6 @@ from gpt_researcher.memory import Memory
 from gpt_researcher.config.config import Config
 from gpt_researcher.utils.llm import create_chat_completion
 from gpt_researcher.utils.tools import create_chat_completion_with_tools, create_search_tool
-from tavily import TavilyClient
 from datetime import datetime
 
 # Setup logging
@@ -67,13 +66,18 @@ class ChatAgentWithMemory:
         self.retriever = None
         self.search_metadata = None
         
-        # Initialize Tavily client (optional - only if API key is available)
+        # Initialize search client: prefer Tavily if TAVILY_API_KEY is set, fall back to DuckDuckGo
+        self._tavily_client = None
         tavily_api_key = os.environ.get("TAVILY_API_KEY")
         if tavily_api_key:
-            self.tavily_client = TavilyClient(api_key=tavily_api_key)
+            try:
+                from tavily import TavilyClient
+                self._tavily_client = TavilyClient(api_key=tavily_api_key)
+                logger.info("Tavily search client initialized (TAVILY_API_KEY configured)")
+            except ImportError:
+                logger.info("tavily-python not installed, falling back to DuckDuckGo")
         else:
-            self.tavily_client = None
-            logger.warning("TAVILY_API_KEY not set - web search in chat will be disabled")
+            logger.info("TAVILY_API_KEY not set, using DuckDuckGo for web search")
         
         # Process document and create vector store if not provided
         if not self.vector_store and False:
@@ -111,43 +115,62 @@ class ChatAgentWithMemory:
         documents = text_splitter.split_text(report)
         return documents
 
-    def quick_search(self, query):
-        """Perform a web search for current information using Tavily"""
+    def _search_tavily(self, query: str):
+        """Search using Tavily API."""
+        results = self._tavily_client.search(query=query, max_results=5)
+        return results
+
+    def _search_duckduckgo(self, query: str):
+        """Search using DuckDuckGo (free, no API key needed)."""
+        from ddgs import DDGS
+        ddgs = DDGS()
         try:
-            # Check if Tavily client is available
-            if self.tavily_client is None:
-                logger.warning(f"Tavily client not available, skipping web search for: {query}")
-                self.search_metadata = {
-                    "query": query,
-                    "sources": [],
-                    "error": "Web search is disabled - TAVILY_API_KEY not configured"
-                }
-                return {
-                    "error": "Web search is disabled - TAVILY_API_KEY not configured",
-                    "results": []
-                }
-            
+            raw_results = list(ddgs.text(query, region='wt-wt', max_results=5))
+        except Exception:
+            raw_results = []
+
+        # Normalize to Tavily-compatible format: {results: [{title, content, url}]}
+        normalized = []
+        for r in raw_results:
+            if not isinstance(r, dict):
+                continue
+            href = r.get("href") or r.get("link") or r.get("url") or ""
+            if not href:
+                continue
+            normalized.append({
+                "title": r.get("title", ""),
+                "content": r.get("body") or r.get("snippet") or r.get("description") or "",
+                "url": href,
+            })
+        return {"results": normalized}
+
+    def quick_search(self, query):
+        """Perform a web search. Uses Tavily if configured, otherwise DuckDuckGo."""
+        try:
             logger.info(f"Performing web search for: {query}")
-            results = self.tavily_client.search(query=query, max_results=5)
+
+            if self._tavily_client is not None:
+                results = self._search_tavily(query)
+            else:
+                results = self._search_duckduckgo(query)
             
             # Store search metadata for frontend
+            result_items = results.get("results", [])
             self.search_metadata = {
                 "query": query,
                 "sources": [
-                    {"title": result.get("title", ""), 
-                     "url": result.get("url", ""),
-                     "content": result.get("content", "")[:200] + "..." if len(result.get("content", "")) > 200 else result.get("content", "")}
-                    for result in results.get("results", [])
+                    {
+                        "title": r.get("title", ""),
+                        "url": r.get("url", ""),
+                        "content": c[:200] + "..." if len(c := r.get("content", "")) > 200 else c,
+                    }
+                    for r in result_items
                 ]
             }
-            
             return results
         except Exception as e:
             logger.error(f"Error performing web search: {str(e)}", exc_info=True)
-            return {
-                "error": str(e),
-                "results": []
-            }
+            return {"error": str(e), "results": []}
 
 
     async def process_chat_completion(self, messages: List[Dict[str, str]]):
